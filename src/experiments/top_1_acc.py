@@ -431,10 +431,7 @@ def aggregate_eval_results(
     backbone_name_or_group: str = "all",
     ft_name_or_group: str = "all",
     output_name: str = "top_1_acc_eval_results",
-    split: str = "test",
 ):
-    if split not in ("val", "test"):
-        raise ValueError("split must be 'val' or 'test'")
     dataset_names = _resolve_names(
         dataset_name_or_group, DATASET_GROUPS, DATASETS, "dataset"
     )
@@ -478,7 +475,7 @@ def aggregate_eval_results(
                         )
                         if seed is None:
                             continue
-                        eval_path = os.path.join(run_dir, f"{split}_acc_eval.json")
+                        eval_path = os.path.join(run_dir, "test_acc_eval.json")
                         if not os.path.isfile(eval_path):
                             continue
                         with open(eval_path, "r", encoding="utf-8") as f:
