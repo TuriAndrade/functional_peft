@@ -3,19 +3,18 @@
 from math import isfinite
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from ...peft_model import PEFTModel
 from ...transformer_backbone import TransformerBackbone
 from ...utils import (
-    GroupedImportance,
     Importance,
-    SVDDecomposition,
-    compute_svd,
+    SVDScale,
     eval_mode,
-    get_aggregation_fn,
     progress,
+    validate_nonnegative_tensor,
 )
 from .svd import ViTB16SVDCompressor
 
@@ -24,115 +23,201 @@ class ViTB16FWSVDCompressor(ViTB16SVDCompressor):
     def __init__(
         self,
         backbone: TransformerBackbone,
-        models: dict[str, PEFTModel],
-        dataloaders: dict[str, dict[str, DataLoader]],
-        aggregation_mode: str = "avg",
-        aggregation_config: dict | None = None,
-        eps: float = 1e-6,
-        grad_chunk_size: int = 1,
+        model: PEFTModel | None,
+        dataloader: DataLoader | None,
     ) -> None:
-        super().__init__(backbone, models, dataloaders)
-        if models is None:
-            raise ValueError("FWSVD requires models and dataloaders")
-        get_aggregation_fn(aggregation_mode)
-        if (
-            not isfinite(eps)
-            or eps <= 0
-            or not isinstance(grad_chunk_size, int)
-            or grad_chunk_size < 1
-        ):
-            raise ValueError("eps and grad_chunk_size must be positive")
-        self.aggregation_mode = aggregation_mode
-        self.aggregation_config = dict(aggregation_config or {})
-        self.eps = eps
-        self.grad_chunk_size = grad_chunk_size
-        self._importance: Importance | None = None
+        super().__init__(backbone)
 
-    def _estimate_importance(
-        self, model: PEFTModel, dataloader: DataLoader, verbose: bool = False
+        if model and (
+            not isinstance(model, PEFTModel) or model.backbone is not backbone
+        ):
+            raise ValueError("model must be a PEFTModel using the given backbone")
+
+        if dataloader and not isinstance(dataloader, DataLoader):
+            raise TypeError("dataloader must be a DataLoader")
+
+        self.model = model
+        self.dataloader = dataloader
+
+    def _validate_layer_importance(
+        self,
+        layer: nn.Linear,
+        values: list[torch.Tensor],
+    ) -> None:
+        if len(values) != 1:
+            raise ValueError("FWSVD requires one importance tensor")
+
+        validate_nonnegative_tensor(
+            values[0],
+            tuple(layer.weight.shape),
+        )
+
+    def estimate_importance(
+        self,
+        verbose: bool = False,
+        grad_chunk_size: int = 1,
+        accumulate_on_cpu: bool = False,
     ) -> Importance:
+        if type(grad_chunk_size) is not int or grad_chunk_size < 1:
+            raise ValueError("grad_chunk_size must be a positive integer")
+
+        config = (grad_chunk_size, accumulate_on_cpu)
+
+        cached = self._get_cached_importance(config)
+        if cached is not None:
+            return cached
+
         if torch.is_inference_mode_enabled():
             raise RuntimeError("FWSVD requires autograd; disable inference_mode")
+
+        self._check_original_layers()
+
+        device = next(self.model.parameters()).device
+
         fisher = {
-            name: torch.zeros_like(layer.weight, dtype=torch.float32, device="cpu")
+            name: torch.zeros_like(
+                layer.weight,
+                dtype=torch.float32,
+                device="cpu" if accumulate_on_cpu else layer.weight.device,
+            )
             for name, layer in self._original_layers.items()
         }
+
         weights = [layer.weight for layer in self._original_layers.values()]
-        requires_grad = [w.requires_grad for w in weights]
+
+        requires_grad = [weight.requires_grad for weight in weights]
+
+        seen_forward, seen_backward = set(), set()
         samples = 0
 
         def make_hook(name):
             def forward_hook(module, inputs, output):
-                x = inputs[0].detach()
+                if name in seen_forward:
+                    raise RuntimeError(
+                        f"Target layer {name!r} was called multiple times"
+                    )
 
-                def output_gradient_hook(dy):
-                    value = torch.zeros_like(module.weight, dtype=torch.float32)
-                    for start in range(0, x.shape[0], self.grad_chunk_size):
-                        stop = start + self.grad_chunk_size
-                        per_example = torch.bmm(
+                seen_forward.add(name)
+
+                x = (
+                    inputs[0]
+                    .detach()
+                    .reshape(
+                        inputs[0].shape[0],
+                        -1,
+                        module.in_features,
+                    )
+                )
+
+                def backward_hook(dy):
+                    seen_backward.add(name)
+
+                    dy = dy.detach().reshape(
+                        dy.shape[0],
+                        -1,
+                        module.out_features,
+                    )
+
+                    target = fisher[name]
+
+                    block = (
+                        torch.zeros_like(
+                            module.weight,
+                            dtype=torch.float32,
+                        )
+                        if target.device != dy.device
+                        else target
+                    )
+
+                    for start in range(
+                        0,
+                        x.shape[0],
+                        grad_chunk_size,
+                    ):
+                        stop = start + grad_chunk_size
+
+                        grads = torch.bmm(
                             dy[start:stop].float().transpose(1, 2),
                             x[start:stop].float(),
                         )
-                        value.add_(per_example.square().sum(dim=0))
-                    fisher[name].add_(value.cpu())
 
-                output.register_hook(output_gradient_hook)
+                        block.add_(grads.square_().sum(dim=0))
+
+                    if block is not target:
+                        target.add_(block.cpu())
+
+                output.register_hook(backward_hook)
 
             return forward_hook
 
         handles = []
+
         try:
             for weight in weights:
                 weight.requires_grad_(True)
-            handles = [
-                layer.register_forward_hook(make_hook(name))
-                for name, layer in self._original_layers.items()
-            ]
-            device = next(model.parameters()).device
-            with eval_mode(model), torch.enable_grad():
-                for batch in progress(dataloader, verbose, "FWSVD calibration"):
-                    x, y = batch[:2]
-                    x = x.to(device, non_blocking=True)
-                    y = y.to(device, non_blocking=True)
-                    loss = F.cross_entropy(model(x).float(), y, reduction="sum")
-                    # Gradient hooks receive independent per-example contributions.
+
+            for name, layer in self._original_layers.items():
+                handles.append(layer.register_forward_hook(make_hook(name)))
+
+            with (
+                eval_mode(self.model),
+                torch.enable_grad(),
+                torch.autocast(
+                    device_type=device.type,
+                    enabled=False,
+                ),
+            ):
+                for batch in progress(
+                    self.dataloader,
+                    verbose,
+                    "FWSVD calibration",
+                ):
+                    seen_forward.clear()
+                    seen_backward.clear()
+
+                    x, y = (value.to(device, non_blocking=True) for value in batch[:2])
+
+                    loss = F.cross_entropy(
+                        self.model(x).float(),
+                        y,
+                        reduction="sum",
+                    )
+
                     torch.autograd.grad(loss, weights)
+
+                    if seen_forward != fisher.keys() or seen_backward != fisher.keys():
+                        raise RuntimeError("Some FWSVD target layers were unused")
+
                     samples += x.shape[0]
+
         finally:
             for handle in handles:
                 handle.remove()
+
             for weight, flag in zip(weights, requires_grad):
                 weight.requires_grad_(flag)
+
         if samples == 0:
             raise ValueError("Calibration loader must contain samples")
-        return {name: value / samples for name, value in fisher.items()}
 
-    def _aggregate(self, importance: GroupedImportance) -> Importance:
-        return get_aggregation_fn(self.aggregation_mode)(
-            importance, **self.aggregation_config
-        )
+        importance = {
+            name: [value.div_(samples).cpu()] for name, value in fisher.items()
+        }
 
-    def decompose(self, verbose: bool = False) -> dict[str, SVDDecomposition]:
-        if self._decompositions is not None:
-            return self._decompositions
-        self._check_layers()
-        if self._importance is None:
-            grouped = {}
-            for name, model in self.models.items():
-                grouped[name] = {}
-                for group, loader in self.dataloaders[name].items():
-                    if verbose:
-                        print(f"FWSVD: {name} / {group}")
-                    grouped[name][group] = self._estimate_importance(
-                        model, loader, verbose
-                    )
-            self._importance = self._aggregate(grouped)
-        decompositions = {}
-        for name, layer in progress(
-            self._original_layers.items(), verbose, "FWSVD SVD"
-        ):
-            column_importance = self._importance[name].sum(dim=0)
-            scale = (column_importance + self.eps).sqrt()
-            decompositions[name] = compute_svd(layer.weight, scale)
-        self._decompositions = decompositions
-        return decompositions
+        return self._cache_importance(importance, config)
+
+    def _get_svd_scale(
+        self,
+        name: str,
+        eps: float = 1e-6,
+    ) -> SVDScale | None:
+        if not isfinite(eps) or eps <= 0:
+            raise ValueError("eps must be finite and positive")
+
+        rows = self._importance[name][0].sum(dim=1)
+        mean = rows.mean()
+
+        if mean == 0:
+            return None
+
+        return SVDScale(left=rows.clamp_min(eps * mean).sqrt())
