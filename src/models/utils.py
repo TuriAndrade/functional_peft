@@ -472,11 +472,40 @@ class AggregationContext:
         return [self.models[i] for i in self.task_model_indices]
 
 
+@torch.no_grad()
+def _prepare_importance_factor(value, device, normalize):
+    value = value.detach().to(device, dtype=torch.float32)
+    is_matrix = (
+        value.ndim == 2
+        and value.shape[0] == value.shape[1]
+        and torch.allclose(value, value.mT, rtol=1e-5, atol=1e-7)
+    )
+    if not torch.isfinite(value).all():
+        raise ValueError("Nonfinite importance")
+
+    if is_matrix:
+        value = (value + value.mT) * 0.5
+        scale = value.trace()
+    else:
+        if (value < 0).any():
+            raise ValueError("Negative elementwise importance")
+        scale = value.sum()
+
+    if normalize:
+        if scale > 0:
+            value = value / scale
+        elif torch.count_nonzero(value):
+            raise ValueError("Invalid importance normalization")
+        # Zero importance remains zero.
+
+    return value, is_matrix
+
+
 class PowerAggregator:
-    """Cache the factor-wise power mean of normalized task importances."""
+    """Cache the factor-wise power mean of task importances."""
 
     @torch.no_grad()
-    def __init__(self, importances, context, power=1):
+    def __init__(self, importances, context, power=1, normalize=True):
         if not isfinite(power) or power < 1:
             raise ValueError("power must be finite and at least 1")
 
@@ -497,32 +526,9 @@ class PowerAggregator:
                     raise ValueError(f"Importance factor counts differ for {name}")
 
                 for i, value in enumerate(values):
-                    value = value.detach().to(context.device, dtype=torch.float32)
-                    is_matrix = (
-                        value.ndim == 2
-                        and value.shape[0] == value.shape[1]
-                        and torch.allclose(value, value.mT, rtol=1e-5, atol=1e-7)
+                    value, is_matrix = _prepare_importance_factor(
+                        value, context.device, normalize
                     )
-                    if not torch.isfinite(value).all():
-                        raise ValueError(f"Nonfinite importance for {name}")
-
-                    if is_matrix:
-                        value = (value + value.mT) * 0.5
-                        scale = value.trace()
-                    else:
-                        if (value < 0).any():
-                            raise ValueError(
-                                f"Negative elementwise importance for {name}"
-                            )
-                        scale = value.sum()
-
-                    # Zero importance contributes a zero tensor to the mean.
-                    if scale > 0:
-                        value = value / scale
-                    elif not torch.count_nonzero(value):
-                        value = torch.zeros_like(value)
-                    else:
-                        raise ValueError(f"Invalid importance normalization for {name}")
 
                     if power != 1:
                         value = self._power(value, power, is_matrix)
@@ -721,11 +727,29 @@ class DROAggregator:
         feedback="reconstruction",
         regret=True,
         geometry=None,
+        normalize=True,
     ):
         if iterations < 1 or eta <= 0:
             raise ValueError("iterations and eta must be positive")
         self.context = context
+        # Preserve raw importance for feedback and individual references.
         self.importances = [_to_cpu(importance) for importance in importances]
+        if not self.importances:
+            raise ValueError("At least one task importance is required")
+        self.aggregation_importances = (
+            [
+                {
+                    name: [
+                        _prepare_importance_factor(value, "cpu", True)[0]
+                        for value in values
+                    ]
+                    for name, values in importance.items()
+                }
+                for importance in self.importances
+            ]
+            if normalize
+            else self.importances
+        )
         self.iterations = iterations
         self.eta = eta
         self.regret = regret
@@ -750,7 +774,7 @@ class DROAggregator:
     def __call__(self, ratio):
         if ratio in self.cache:
             return _weighted_mean(
-                self.importances, self.cache[ratio], self.context.device
+                self.aggregation_importances, self.cache[ratio], self.context.device
             )
 
         n = len(self.importances)
@@ -764,7 +788,9 @@ class DROAggregator:
         history = []
         for iteration in range(self.iterations):
             weights = log_weights.softmax(dim=0)
-            importance = _weighted_mean(self.importances, weights, self.context.device)
+            importance = _weighted_mean(
+                self.aggregation_importances, weights, self.context.device
+            )
             backbone, models = self.context.compress(ratio, importance)
             scores = self.feedback(backbone, models) - reference
             del backbone, models, importance
@@ -788,7 +814,9 @@ class DROAggregator:
             log_weights -= torch.logsumexp(log_weights, dim=0)
         self.cache[ratio] = best_weights
         self.history[ratio] = history
-        return _weighted_mean(self.importances, best_weights, self.context.device)
+        return _weighted_mean(
+            self.aggregation_importances, best_weights, self.context.device
+        )
 
     def diagnostics(self, ratio):
         return {

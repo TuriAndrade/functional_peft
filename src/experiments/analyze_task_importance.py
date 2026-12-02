@@ -1,11 +1,13 @@
-"""Build a single command for task importance analysis."""
+"""Build commands for task importance analysis."""
 
 import json
 import shlex
-from itertools import product
 
-from .single_compression import COMPRESSION_METHODS as SINGLE_COMPRESSION_METHODS
-from .single_compression import EVAL_SEEDS
+from .eval_single_model_compression import (
+    COMPRESSION_ARGS,
+    COMPRESSION_METHODS as SINGLE_COMPRESSION_METHODS,
+    EVAL_SEEDS,
+)
 from .top_1_acc import (
     DATASETS,
     DATASET_GROUPS,
@@ -15,16 +17,7 @@ from .top_1_acc import (
 )
 
 
-IMPORTANCE_ANALYSIS_ARGS = {
-    "eval_seed": EVAL_SEEDS[0],
-    "n_calibration_samples": 2048,
-    "gpu_batch_size": 16,
-    "num_workers": 0,
-    "seed": 0,
-    "device": "cuda",
-    "override": False,
-}
-
+IMPORTANCE_ANALYSIS_ARGS = {**COMPRESSION_ARGS, "eval_seeds": EVAL_SEEDS}
 COMPRESSION_METHODS = {
     name: SINGLE_COMPRESSION_METHODS[name] for name in ("svdllm", "facts")
 }
@@ -50,13 +43,11 @@ def build_importance_analysis_run(
         COMPRESSION_METHODS,
         "compression method",
     )
-    tasks = list(product(dataset_names, ft_names))
     args = {
         **IMPORTANCE_ANALYSIS_ARGS,
         "backbone_name": backbone_name,
-        "dataset_names": [dataset for dataset, _ in tasks],
-        "peft_names": [ft for _, ft in tasks],
-        "dataset_splits": [1] * len(tasks),
+        "dataset_names": list(dataset_names),
+        "peft_names": ft_names,
         "compression_methods": [
             COMPRESSION_METHODS[name]["compression_method"]
             for name in compression_names
@@ -66,5 +57,11 @@ def build_importance_analysis_run(
             for name in compression_names
         ],
     }
-    command = f"python -m scripts.analyze_task_importance --args-json {shlex.quote(json.dumps(args))}"
-    _write_commands([command], output_name, 0)
+    commands = []
+    for normalize in (True, False):
+        run_args = {**args, "normalize": normalize}
+        commands.append(
+            f"python -m scripts.analyze_task_importance --args-json "
+            f"{shlex.quote(json.dumps(run_args))}"
+        )
+    _write_commands(commands, output_name, 0)
