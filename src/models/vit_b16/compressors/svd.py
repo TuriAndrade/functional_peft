@@ -22,6 +22,8 @@ from ..backbone import ViTB16Backbone
 
 
 class ViTB16SVDCompressor(BackboneCompressor):
+    requires_importance: bool = False
+
     def __init__(
         self,
         backbone: TransformerBackbone,

@@ -19,6 +19,8 @@ from .svd import ViTB16SVDCompressor
 
 
 class ViTB16ASVDCompressor(ViTB16SVDCompressor):
+    requires_importance: bool = True
+
     def __init__(
         self,
         backbone: TransformerBackbone,

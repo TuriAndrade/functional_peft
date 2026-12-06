@@ -5,11 +5,14 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import argparse
+import fcntl
+import hashlib
 from copy import deepcopy
 from inspect import signature
 import json
 import os
 from pathlib import Path
+from uuid import uuid4
 
 import torch
 
@@ -63,7 +66,7 @@ def _load_configs(args):
 
 def _save_json(obj, path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
     try:
         save_config(config=obj, path=tmp)
         os.replace(tmp, path)
@@ -71,7 +74,7 @@ def _save_json(obj, path):
         tmp.unlink(missing_ok=True)
 
 
-def _save_experiment_config(args, configs, output_dir):
+def _save_experiment_config(args, configs, output_dir, importance_paths):
     metadata = {
         key: value
         for key, value in vars(args).items()
@@ -105,6 +108,21 @@ def _save_experiment_config(args, configs, output_dir):
             for i, config in enumerate(configs)
         ],
     )
+    metadata["importance_cache"] = [
+        {
+            "task_index": task_index,
+            "model_index": i,
+            "dataset_name": configs[i]["dataset_name"],
+            "dataset_splits": len(importance_paths[i]),
+            "split_index": rank,
+            "path": str(path.relative_to(output_dir.parent.parent)),
+        }
+        for task_index, (i, rank, path) in enumerate(
+            (i, rank, path)
+            for i, paths in enumerate(importance_paths)
+            for rank, path in enumerate(paths)
+        )
+    ]
     _save_json(metadata, output_dir / "config.json")
 
 
@@ -129,7 +147,7 @@ def _partition_loaders(dataset, split, n_samples, splits, loader_kwargs):
     return loaders
 
 
-def _build_dataloaders(args, configs, calibrate):
+def _build_dataloaders(args, configs, calibrate, evaluate=True):
     loader_kwargs = {
         "batch_size": args.gpu_batch_size,
         "num_workers": args.num_workers,
@@ -166,6 +184,8 @@ def _build_dataloaders(args, configs, calibrate):
             _partition_loaders(
                 dataset, "test", args.n_test_samples[i], splits, loader_kwargs
             )
+            if evaluate
+            else []
         )
     return calibration_loaders, test_loaders
 
@@ -208,27 +228,93 @@ def _build_compressor(compressor_cls, backbone, model, dataloader, config):
     return compressor_cls(**kwargs, **config["init"])
 
 
-def _iter_importances(args, configs, compressor_cls, backbone, models, loaders):
-    config = args.compression_config
-    for checkpoint, model, partitions in zip(configs, models, loaders):
-        for rank, loader in enumerate(partitions):
-            print(
-                f"\n===== Importance: {checkpoint['dataset_name']} / "
-                f"split {rank + 1}/{len(partitions)} =====",
-                flush=True,
+def get_experiment_id(compression_config):
+    return hashlib.sha256(
+        json.dumps(compression_config, sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()[:16]
+
+
+def _get_ft_name(config):
+    name = config["peft_name"]
+    if name == "vpt":
+        peft_config = config["peft_config"]
+        if peft_config["prompt_length"] == 0:
+            return "linear_probe"
+        return f"vpt_{peft_config['prompt_mode']}"
+    return name
+
+
+def _get_importance_paths(args, configs, cache_dir):
+    compression_id = get_experiment_id(args.compression_config)
+    return [
+        [
+            cache_dir
+            / _get_ft_name(config)
+            / args.compression_method
+            / compression_id
+            / f"{config['dataset_name']}_{splits}_splits_{rank}.pt"
+            for rank in range(splits)
+        ]
+        for config, splits in zip(configs, args.dataset_splits)
+    ]
+
+
+def _save_importance(importance, path):
+    tmp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        # PyTorch serializes storage on CPU and retains original device tags.
+        torch.save(importance, tmp)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _load_importance(path, device):
+    # Preserve CPU tensors and remap accelerator tensors to this job's device.
+    print(f"Loading cached importance: {path}", flush=True)
+    return torch.load(
+        path,
+        map_location=lambda storage, location: (
+            storage if location == "cpu" else storage.to(device=torch.device(device))
+        ),
+        weights_only=True,
+    )
+
+
+def _load_or_compute_importance(args, compressor_cls, backbone, model, loader, path):
+    if path.is_file():
+        return _load_importance(path, args.device)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the lock file: removing it can break synchronization between waiters.
+    with path.with_suffix(".pt.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path.is_file():
+            return _load_importance(path, args.device)
+
+        print(f"Estimating importance: {path}", flush=True)
+        config = args.compression_config
+        compressor = _build_compressor(compressor_cls, backbone, model, loader, config)
+        importance = compressor.estimate_importance(
+            verbose=True, **config["importance"]
+        )
+        if importance is None:
+            raise RuntimeError("Joint aggregation requires task importance estimates")
+        del compressor
+        _save_importance(importance, path)
+        return importance
+
+
+def _iter_importances(
+    args, compressor_cls, backbone, models, loaders, paths, missing_only=False
+):
+    for model, partitions, task_paths in zip(models, loaders, paths):
+        for loader, path in zip(partitions, task_paths):
+            if missing_only and path.is_file():
+                continue
+            yield _load_or_compute_importance(
+                args, compressor_cls, backbone, model, loader, path
             )
-            compressor = _build_compressor(
-                compressor_cls, backbone, model, loader, config
-            )
-            importance = compressor.estimate_importance(
-                verbose=True, **config["importance"]
-            )
-            if importance is None:
-                raise RuntimeError(
-                    "Joint aggregation requires task importance estimates"
-                )
-            del compressor
-            yield importance
 
 
 def _evaluate(
@@ -246,9 +332,6 @@ def _evaluate(
     print(f"\n===== Retained ratio {ratio:g} =====", flush=True)
     output_dir.mkdir(parents=True, exist_ok=True)
     result_path = output_dir / "results.json"
-    if args.override:
-        result_path.unlink(missing_ok=True)
-
     backbone.eval()
     tasks = []
     for i, (config, model, loaders) in enumerate(zip(configs, models, test_loaders)):
@@ -260,7 +343,8 @@ def _evaluate(
                 f"split {rank + 1}/{len(loaders)}",
                 flush=True,
             )
-            tmp_name = f".test_acc_eval.{os.getpid()}.{i}.{rank}.tmp.json"
+
+            tmp_name = f".test_acc_eval.{uuid4().hex}.tmp.json"
             try:
                 evaluation = trainer.evaluate_acc(
                     loader=loader, topk=(1,), save_name=tmp_name, device=args.device
@@ -282,7 +366,7 @@ def _evaluate(
                         "split_index": rank,
                         "dataset_splits": len(loaders),
                         "n_calibration_samples": calibration_counts[i][rank]
-                        if ratio < 1
+                        if ratio < 1 and calibration_counts[i]
                         else None,
                     }
                 )
@@ -339,36 +423,49 @@ def main():
     set_seed(args.seed)
 
     configs = _load_configs(args)
+    compressor_cls = backbone_compressors[configs[0]["backbone_name"]][
+        args.compression_method
+    ]
+    requires_importance = compressor_cls.requires_importance
+    config = args.compression_config
 
-    output_dir = (
+    joint_dir = (
         Path(os.environ.get("EXPERIMENTS_DIR", "./experiments")).expanduser().resolve()
         / "top_1_acc_eval"
         / configs[0]["backbone_name"]
-        / "multitask_compression_eval"
-        / args.experiment_id
+        / "joint_compression_eval"
+    )
+    output_dir = joint_dir / "compression_eval" / args.experiment_id
+    importance_paths = (
+        _get_importance_paths(args, configs, joint_dir / "importance_cache")
+        if requires_importance
+        else []
+    )
+    missing_importances = any(ratio < 1 for ratio in args.ratios) and any(
+        not path.is_file() for paths in importance_paths for path in paths
     )
     pending = {
         ratio: output_dir / str(ratio)
         for ratio in args.ratios
         if args.override or not (output_dir / str(ratio) / "results.json").is_file()
     }
-    if not pending:
+    _save_experiment_config(args, configs, output_dir, importance_paths)
+    if not pending and not missing_importances:
         print("Experiment already done. Skipping.")
         return
 
-    _save_experiment_config(args, configs, output_dir)
     calibration_loaders, test_loaders = _build_dataloaders(
-        args, configs, calibrate=any(ratio < 1 for ratio in pending)
+        args,
+        configs,
+        calibrate=requires_importance
+        and (missing_importances or any(ratio < 1 for ratio in pending)),
+        evaluate=bool(pending),
     )
     calibration_counts = [
         [len(loader.sampler) for loader in loaders] for loaders in calibration_loaders
     ]
     backbone, peft_models = _build_models(args, configs)
     original_params = sum(p.numel() for p in backbone.parameters())
-    compressor_cls = backbone_compressors[configs[0]["backbone_name"]][
-        args.compression_method
-    ]
-    config = args.compression_config
 
     if 1.0 in pending:
         _evaluate(
@@ -382,10 +479,40 @@ def main():
             pending.pop(1.0),
             original_params,
         )
+    set_seed(args.seed)
     if not pending:
+        if missing_importances:
+            for _ in _iter_importances(
+                args,
+                compressor_cls,
+                backbone,
+                peft_models,
+                calibration_loaders,
+                importance_paths,
+                missing_only=True,
+            ):
+                pass
         return
 
-    set_seed(args.seed)
+    # Importance-free compression: reuse decompositions across ratios.
+    if not requires_importance:
+        compressor = _build_compressor(compressor_cls, backbone, None, None, config)
+        for ratio, ratio_dir in pending.items():
+            compressor(ratio, importance=None, verbose=True, **config["compression"])
+            _evaluate(
+                args,
+                configs,
+                backbone,
+                peft_models,
+                test_loaders,
+                calibration_counts,
+                ratio,
+                ratio_dir,
+                original_params,
+            )
+        return
+
+    # Importance-dependent compression.
     task_model_indices = [
         i for i, partitions in enumerate(calibration_loaders) for _ in partitions
     ]
@@ -420,10 +547,16 @@ def main():
         device=args.device,
         compress=compress,
     )
+    importance_iter = _iter_importances(
+        args,
+        compressor_cls,
+        backbone,
+        peft_models,
+        calibration_loaders,
+        importance_paths,
+    )
     aggregator = AGGREGATORS[args.aggregation_mode](
-        _iter_importances(
-            args, configs, compressor_cls, backbone, peft_models, calibration_loaders
-        ),
+        importance_iter,
         context=context,
         **args.aggregation_config,
     )
@@ -451,6 +584,10 @@ def main():
             ),
         )
         del compressed_backbone, compressed_models
+
+    # Ensure every task is cached even if an aggregator stops consuming early.
+    for _ in importance_iter:
+        pass
 
 
 if __name__ == "__main__":
