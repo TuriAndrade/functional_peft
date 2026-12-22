@@ -1,15 +1,14 @@
 """Generate independent single-checkpoint compression evaluation commands."""
 
+import math
+from pathlib import Path
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 import hashlib
 import json
 import os
 import shlex
-import math
-from pathlib import Path
-
-import matplotlib.pyplot as plt
-import numpy as np
-import pandas as pd
 
 from .top_1_acc import (
     BACKBONES,
@@ -23,9 +22,9 @@ from .top_1_acc import (
 
 
 COMPRESSION_ARGS = {
-    "ratios": [1.0, 0.875, 0.75, 0.625, 0.5, 0.375, 0.25, 0.125],
-    "n_calibration_samples": 2048,
-    "n_test_samples": 2048,
+    "ratios": [1.0, 0.75, 0.5, 0.25],
+    "n_calibration_samples": 1024,
+    "n_test_samples": 1024,
     "gpu_batch_size": 16,
     "num_workers": 0,
     "seed": 0,
@@ -96,37 +95,38 @@ COMPRESSION_METHODS = {
     },
 }
 
-
 COMPRESSION_METHOD_GROUPS = {
     "svd_baselines": ["svd", "asvd", "fwsvd", "svdllm", "facts"],
     "all": list(COMPRESSION_METHODS),
 }
 
-
 EVAL_SEEDS = [1]
 
 
-def get_experiment_id(compression_config: dict) -> str:
+def get_experiment_id(args: dict) -> str:
+    config = {
+        key: args[key]
+        for key in (
+            "load_path",
+            "compression_method",
+            "compression_config",
+            "n_calibration_samples",
+            "seed",
+        )
+    }
     return hashlib.sha256(
-        json.dumps(
-            compression_config,
-            sort_keys=True,
-            allow_nan=False,
-        ).encode()
+        json.dumps(config, sort_keys=True, allow_nan=False).encode()
     ).hexdigest()[:16]
 
 
 def _get_ft_name(config):
-    peft_name = config["peft_name"]
-    peft_config = config["peft_config"]
-
-    if peft_name == "vpt":
+    name = config["peft_name"]
+    if name == "vpt":
+        peft_config = config["peft_config"]
         if peft_config["prompt_length"] == 0:
             return "linear_probe"
-
         return f"vpt_{peft_config['prompt_mode']}"
-
-    return peft_name
+    return name
 
 
 def _get_load_path(
@@ -167,10 +167,7 @@ def _get_load_path(
         ):
             continue
 
-        with open(
-            os.path.join(run_dir, "config.json"),
-            encoding="utf-8",
-        ) as f:
+        with open(os.path.join(run_dir, "config.json"), encoding="utf-8") as f:
             config = json.load(f)
 
         if (
@@ -181,7 +178,7 @@ def _get_load_path(
         ):
             raise ValueError(f"Checkpoint configuration mismatch: {run_dir}")
 
-        matches.append(os.path.abspath(run_dir))
+        matches.append(os.path.realpath(run_dir))
 
     if len(matches) != 1:
         raise ValueError(
@@ -202,21 +199,12 @@ def build_single_compression_runs(
     max_runs_per_file: int = 0,
 ):
     dataset_names = _resolve_names(
-        dataset_name_or_group,
-        DATASET_GROUPS,
-        DATASETS,
-        "dataset",
+        dataset_name_or_group, DATASET_GROUPS, DATASETS, "dataset"
     )
-
     backbone_names = _resolve_names(
-        backbone_name_or_group,
-        BACKBONE_GROUPS,
-        BACKBONES,
-        "backbone",
+        backbone_name_or_group, BACKBONE_GROUPS, BACKBONES, "backbone"
     )
-
     ft_names = _resolve_methods(ft_name_or_group)
-
     compression_names = _resolve_names(
         compression_name_or_group,
         COMPRESSION_METHOD_GROUPS,
@@ -224,8 +212,9 @@ def build_single_compression_runs(
         "compression method",
     )
 
-    experiments_dir = os.environ.get("EXPERIMENTS_DIR", "./experiments")
-
+    experiments_dir = os.path.expanduser(
+        os.environ.get("EXPERIMENTS_DIR", "./experiments")
+    )
     commands = []
 
     for backbone_name in backbone_names:
@@ -241,28 +230,19 @@ def build_single_compression_runs(
                     )
 
                     for compression_name in compression_names:
-                        method = COMPRESSION_METHODS[compression_name]
-
-                        experiment_id = get_experiment_id(method["compression_config"])
-
                         args = {
                             **COMPRESSION_ARGS,
-                            "compression_method": method["compression_method"],
-                            "compression_config": method["compression_config"],
+                            **COMPRESSION_METHODS[compression_name],
                             "load_path": load_path,
-                            "experiment_id": experiment_id,
                         }
+                        args["experiment_id"] = get_experiment_id(args)
 
                         commands.append(
                             "python -m scripts.eval_single_model_compression "
                             f"--args-json {shlex.quote(json.dumps(args))}"
                         )
 
-    _write_commands(
-        commands,
-        output_name,
-        max_runs_per_file,
-    )
+    _write_commands(commands, output_name, max_runs_per_file)
 
 
 def evaluate_single_compression_runs(
@@ -272,21 +252,12 @@ def evaluate_single_compression_runs(
     compression_name_or_group: str = "all",
 ):
     dataset_names = _resolve_names(
-        dataset_name_or_group,
-        DATASET_GROUPS,
-        DATASETS,
-        "dataset",
+        dataset_name_or_group, DATASET_GROUPS, DATASETS, "dataset"
     )
-
     backbone_names = _resolve_names(
-        backbone_name_or_group,
-        BACKBONE_GROUPS,
-        BACKBONES,
-        "backbone",
+        backbone_name_or_group, BACKBONE_GROUPS, BACKBONES, "backbone"
     )
-
     ft_names = _resolve_methods(ft_name_or_group)
-
     compression_names = _resolve_names(
         compression_name_or_group,
         COMPRESSION_METHOD_GROUPS,
@@ -294,63 +265,44 @@ def evaluate_single_compression_runs(
         "compression method",
     )
 
-    experiments_dir = os.environ.get("EXPERIMENTS_DIR", "./experiments")
-
-    ratios = sorted(
-        map(float, COMPRESSION_ARGS["ratios"]),
-        reverse=True,
+    experiments_dir = (
+        Path(os.environ.get("EXPERIMENTS_DIR", "./experiments")).expanduser().resolve()
     )
-
-    methods = {
-        name: {
-            **COMPRESSION_METHODS[name],
-            "experiment_id": get_experiment_id(
-                COMPRESSION_METHODS[name]["compression_config"]
-            ),
-        }
-        for name in compression_names
-    }
+    output_dir = experiments_dir / "single_compression_eval"
+    ratios = sorted(set(map(float, COMPRESSION_ARGS["ratios"])), reverse=True)
 
     columns = [
         f"{name}_retention_{ratio}" for ratio in ratios for name in compression_names
     ]
 
-    output_name = f"{compression_name_or_group}_single_compression_results"
-
     for backbone_name in backbone_names:
-        output_dir = Path(experiments_dir) / "top_1_acc_eval" / backbone_name
-
+        output_name = (
+            f"{backbone_name}_{compression_name_or_group}_single_compression_results"
+        )
         rows = {}
 
         for dataset_name in dataset_names:
-            load_paths = [
-                Path(
-                    _get_load_path(
+            accuracies = {column: [] for column in columns}
+
+            for ft_name in ft_names:
+                for seed in EVAL_SEEDS:
+                    load_path = _get_load_path(
                         experiments_dir,
                         backbone_name,
                         dataset_name,
                         ft_name,
                         seed,
                     )
-                )
-                for ft_name in ft_names
-                for seed in EVAL_SEEDS
-            ]
 
-            row = {}
-
-            for ratio in ratios:
-                for compression_name, method in methods.items():
-                    accuracies = []
-
-                    for load_path in load_paths:
+                    for name in compression_names:
+                        args = {
+                            **COMPRESSION_ARGS,
+                            **COMPRESSION_METHODS[name],
+                            "load_path": load_path,
+                        }
+                        experiment_id = get_experiment_id(args)
                         result_path = (
-                            load_path
-                            / "compression_eval"
-                            / str(ratio)
-                            / method["compression_method"]
-                            / method["experiment_id"]
-                            / "results.json"
+                            output_dir / backbone_name / experiment_id / "results.json"
                         )
 
                         if not result_path.is_file():
@@ -358,25 +310,25 @@ def evaluate_single_compression_runs(
                                 f"Missing compression results: {result_path}"
                             )
 
-                        with result_path.open(encoding="utf-8") as f:
-                            results = json.load(f)
+                        results = json.loads(result_path.read_text(encoding="utf-8"))
 
-                        accuracies.append(float(results["accuracy"]["top1"]))
+                        for ratio in ratios:
+                            if str(ratio) not in results:
+                                raise ValueError(
+                                    f"Missing ratio {ratio} in {result_path}"
+                                )
 
-                    column = f"{compression_name}_retention_{ratio}"
-                    row[column] = float(np.mean(accuracies))
+                            accuracy = results[str(ratio)]["accuracy"]["top1"]
+                            accuracies[f"{name}_retention_{ratio}"].append(
+                                float(accuracy)
+                            )
 
-            rows[dataset_name] = row
+            rows[dataset_name] = {
+                column: float(np.mean(values)) for column, values in accuracies.items()
+            }
 
-        df = pd.DataFrame.from_dict(
-            rows,
-            orient="index",
-            columns=columns,
-        )
-
+        df = pd.DataFrame.from_dict(rows, orient="index", columns=columns)
         df.index.name = "dataset"
-
-        output_dir.mkdir(parents=True, exist_ok=True)
 
         csv_path = output_dir / f"{output_name}.csv"
         df.to_csv(csv_path, float_format="%.6f")
@@ -390,26 +342,22 @@ def evaluate_single_compression_runs(
             figsize=(4.5 * n_cols, 3.5 * n_rows),
             squeeze=False,
         )
-
         axes = axes.ravel()
 
         for ax, dataset_name in zip(axes, dataset_names):
-            for compression_name in compression_names:
-                accuracies = [
-                    df.loc[
-                        dataset_name,
-                        f"{compression_name}_retention_{ratio}",
-                    ]
+            for name in compression_names:
+                values = [
+                    df.loc[dataset_name, f"{name}_retention_{ratio}"]
                     for ratio in ratios
                 ]
 
                 ax.plot(
                     ratios,
-                    accuracies,
+                    values,
                     marker="o",
                     linewidth=1.8,
                     markersize=4,
-                    label=compression_name.upper(),
+                    label=name.upper(),
                 )
 
             ax.set_title(dataset_name)
@@ -424,11 +372,7 @@ def evaluate_single_compression_runs(
 
         handles, labels = axes[0].get_legend_handles_labels()
 
-        fig.suptitle(
-            f"{backbone_name} — Single compression results",
-            fontsize=14,
-        )
-
+        fig.suptitle(f"{backbone_name} — Single compression results", fontsize=14)
         fig.legend(
             handles,
             labels,
@@ -436,11 +380,9 @@ def evaluate_single_compression_runs(
             ncol=len(compression_names),
             frameon=False,
         )
-
         fig.tight_layout(rect=(0, 0.06, 1, 0.95))
 
         pdf_path = output_dir / f"{output_name}.pdf"
-
         fig.savefig(pdf_path, bbox_inches="tight")
         plt.close(fig)
 

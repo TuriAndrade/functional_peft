@@ -3,11 +3,12 @@
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
-from math import floor, isfinite
-
+from math import floor, isfinite, log
+from torch.utils.data import DataLoader, Subset
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
 
 Importance = dict[str, list[torch.Tensor]]
 
@@ -615,220 +616,747 @@ def _to_cpu(value):
 
 @torch.no_grad()
 def _effective_weight(module, reference, chunk_size=128):
-    """Recover the effective weight of a linear/affine compressed module."""
-    weight = getattr(module, "weight", None)
-    if isinstance(weight, torch.Tensor) and weight.shape == reference.shape:
-        return weight.detach().to(device=reference.device, dtype=torch.float32)
+    """Recover the effective weight of a compressed affine module."""
+    if isinstance(module, LowRankLinear):
+        return module.up.weight.detach().float() @ module.down.weight.detach().float()
 
-    # Does not depend on the compressor's particular low-rank factor layout.
-    # The module must implement an affine map with the original input/output sizes.
+    weight = getattr(module, "weight", None)
+
+    if isinstance(weight, torch.Tensor) and weight.shape == reference.shape:
+        return weight.detach().to(reference).float()
+
     device, dtype = reference.device, reference.dtype
     n_out, n_in = reference.shape
-    zero = torch.zeros(1, n_in, device=device, dtype=dtype)
-    bias = module(zero)
+
+    bias = module(torch.zeros(1, n_in, device=device, dtype=dtype))
     result = torch.empty(n_out, n_in, device=device, dtype=torch.float32)
+
     for start in range(0, n_in, chunk_size):
         stop = min(start + chunk_size, n_in)
         basis = torch.zeros(stop - start, n_in, device=device, dtype=dtype)
         rows = torch.arange(stop - start, device=device)
         basis[rows, rows + start] = 1
         result[:, start:stop] = (module(basis) - bias).T.float()
+
     return result
 
 
-class ReconstructionFeedback:
-    """Quadratic feedback for SVD-LLM (column) or FACTS (row, column)."""
+class Feedback:
+    """Base class for absolute and relative compression feedback."""
 
-    def __init__(self, context, importances, geometry, eps=1e-12):
-        if geometry not in {"column", "row_column"}:
-            raise ValueError("geometry must be column or row_column")
+    def __init__(self, n_tasks, relative=True, eps=1e-12):
+        self.n_tasks = n_tasks
+        self.relative = relative
+        self.eps = eps
+        self.normalizers = None
+
+    def _scores(self, backbone, models, indices):
+        raise NotImplementedError
+
+    @torch.no_grad()
+    def __call__(self, backbone, models, task_indices=None):
+        indices = (
+            list(range(self.n_tasks)) if task_indices is None else list(task_indices)
+        )
+
+        scores = self._scores(backbone, models, indices)
+
+        if self.relative:
+            scores = scores / self.normalizers[indices]
+
+        return scores
+
+
+class ReconstructionFeedback(Feedback):
+    """Quadratic reconstruction error."""
+
+    def __init__(
+        self,
+        context,
+        importances,
+        geometry,
+        relative=True,
+        eps=1e-12,
+    ):
+        super().__init__(len(importances), relative, eps)
+
+        if geometry not in {"row", "column", "row_column"}:
+            raise ValueError("Invalid reconstruction geometry")
+
         self.context = context
         self.importances = importances
         self.geometry = geometry
-        self.eps = eps
         self.names = tuple(importances[0])
-        self.normalizers = self._errors(None).clamp_min(eps)
+
+        if relative:
+            self.normalizers = self._scores(
+                None, None, list(range(self.n_tasks))
+            ).clamp_min(eps)
 
     @torch.no_grad()
-    def _errors(self, compressed, task_indices=None):
-        indices = (
-            list(range(len(self.importances))) if task_indices is None else task_indices
-        )
+    def _scores(self, backbone, models, indices):
         scores = torch.zeros(
-            len(indices), dtype=torch.float64, device=self.context.device
+            len(indices),
+            dtype=torch.float64,
+            device=self.context.device,
         )
+
         for name in self.names:
             weight = self.context.backbone.get_submodule(name).weight.detach()
             delta = weight.float()
-            if compressed is not None:
-                layer = compressed.get_submodule(name)
+
+            if backbone is not None:
+                layer = backbone.get_submodule(name)
                 delta = delta - _effective_weight(layer, weight)
+
             for j, task in enumerate(indices):
-                factors = self.importances[task][name]
-                if self.geometry == "column":
+                factors = [factor.to(delta) for factor in self.importances[task][name]]
+
+                if self.geometry == "row":
+                    (row,) = factors
+                    error = ((row @ delta) * delta).sum()
+
+                elif self.geometry == "column":
                     (column,) = factors
-                    column = column.to(delta)
                     error = ((delta @ column) * delta).sum()
+
                 else:
                     row, column = factors
-                    row, column = row.to(delta), column.to(delta)
                     error = ((row @ delta @ column) * delta).sum()
+
                 scores[j] += error.double().clamp_min(0)
+
         return scores.cpu()
 
-    def __call__(self, backbone, models, task_indices=None):
-        indices = (
-            list(range(len(self.importances))) if task_indices is None else task_indices
+
+class FunctionalFeedback(Feedback):
+    """Loss or accuracy evaluated on fixed, device-cached calibration subsets."""
+
+    def __init__(
+        self,
+        context,
+        metric="loss",
+        n_feedback_samples=None,
+        feedback_seed=0,
+        eps=1e-12,
+    ):
+        super().__init__(
+            len(context.calibration_loaders),
+            relative=False,
+            eps=eps,
         )
-        return self._errors(backbone, indices) / self.normalizers[indices]
 
+        if metric not in ("loss", "acc"):
+            raise ValueError("metric must be 'loss' or 'acc'")
 
-class FunctionalFeedback:
-    """Calibration cross-entropy, assuming batches are (inputs, targets)."""
+        if n_feedback_samples is not None and n_feedback_samples < 1:
+            raise ValueError("n_feedback_samples must be positive or None")
 
-    def __init__(self, context):
         self.context = context
+        self.metric = metric
+        self.batches = []
 
-    @torch.no_grad()
-    def __call__(self, backbone, models, task_indices=None):
-        indices = (
-            range(len(self.context.calibration_loaders))
-            if task_indices is None
-            else task_indices
-        )
-        losses = []
+        generator = torch.Generator().manual_seed(feedback_seed)
+
+        for loader in context.calibration_loaders:
+            # Respect the original calibration partition and sampler.
+            indices = sorted(
+                {int(index) for batch in loader.batch_sampler for index in batch}
+            )
+
+            if not indices:
+                raise ValueError("Empty calibration loader")
+
+            if n_feedback_samples is not None:
+                permutation = torch.randperm(
+                    len(indices),
+                    generator=generator,
+                )[:n_feedback_samples]
+
+                indices = [indices[i] for i in permutation.tolist()]
+
+            # Load and preprocess each feedback sample only once.
+            feedback_loader = DataLoader(
+                Subset(loader.dataset, indices),
+                batch_size=loader.batch_size,
+                shuffle=False,
+                num_workers=loader.num_workers,
+                collate_fn=loader.collate_fn,
+                pin_memory=loader.pin_memory,
+                persistent_workers=False,
+                drop_last=False,
+            )
+
+            # Cache batches on the evaluation device for all DRO iterations.
+            batches = [
+                (
+                    inputs.to(context.device, non_blocking=True),
+                    targets.to(context.device, non_blocking=True),
+                )
+                for inputs, targets in feedback_loader
+            ]
+
+            self.batches.append(batches)
+
+    @torch.inference_mode()
+    def _scores(self, backbone, models, indices):
+        scores = []
+
         for i in indices:
             model = models[self.context.task_model_indices[i]]
-            model.eval()
-            total, count = 0.0, 0
-            for inputs, targets in self.context.calibration_loaders[i]:
-                inputs = inputs.to(self.context.device)
-                targets = targets.to(self.context.device)
-                logits = model(inputs)
-                total += F.cross_entropy(logits, targets, reduction="sum").item()
-                count += targets.shape[0]
-            losses.append(total / count)
-        return torch.tensor(losses, dtype=torch.float64)
+
+            total = torch.zeros(
+                (),
+                device=self.context.device,
+                dtype=torch.float64,
+            )
+            count = 0
+
+            with eval_mode(model):
+                for inputs, targets in self.batches[i]:
+                    logits = model(inputs)
+
+                    if self.metric == "loss":
+                        total += F.cross_entropy(
+                            logits,
+                            targets,
+                            reduction="sum",
+                        ).double()
+
+                    else:
+                        total += (logits.argmax(dim=1) == targets).sum()
+
+                    count += targets.shape[0]
+
+            scores.append(total / count)
+
+        return torch.stack(scores).cpu()
 
 
 # Adaptive task aggregation
 # -------------------------
 
 
+def _normalize_functional_importances(importances):
+    # Functional feedback has no exact quadratic equivalent.
+    # Preserve factor-wise importance normalization.
+    return [
+        {
+            name: [
+                _prepare_importance_factor(value, "cpu", True)[0] for value in values
+            ]
+            for name, values in importance.items()
+        }
+        for importance in importances
+    ]
+
+
+def _single_task_scores(context, feedback, importances, ratio):
+    """Evaluate each task under its independently compressed backbone."""
+    scores = []
+
+    for i, importance in enumerate(importances):
+        importance = _weighted_mean(
+            [importance],
+            [1.0],
+            context.device,
+        )
+
+        backbone, models = context.compress(
+            ratio,
+            importance,
+            task_index=i,
+        )
+
+        scores.append(feedback(backbone, models, [i]).item())
+
+        del backbone, models, importance
+
+    return torch.tensor(scores, dtype=torch.float64)
+
+
 class DROAggregator:
-    """DRO-inspired multiplicative reweighting with ratio-specific feedback."""
+    """Minimax task reweighting using Hedge or AdaHedge."""
 
     def __init__(
         self,
         importances,
         context,
         iterations=10,
-        eta=10.0,
+        eta=None,
         feedback="reconstruction",
         regret=True,
+        relative=True,
         geometry=None,
         normalize=True,
+        n_feedback_samples=None,
+        feedback_seed=0,
+        patience=None,
+        metric="loss",
+        baseline="single",
     ):
-        if iterations < 1 or eta <= 0:
-            raise ValueError("iterations and eta must be positive")
+        if iterations < 1:
+            raise ValueError("iterations must be positive")
+
+        if eta is not None and (not isfinite(eta) or eta <= 0):
+            raise ValueError("eta must be finite and positive or None")
+
+        if patience is not None and (not isinstance(patience, int) or patience < 1):
+            raise ValueError("patience must be a positive integer or None")
+
+        if baseline not in ("single", "original"):
+            raise ValueError("baseline must be 'single' or 'original'")
+
         self.context = context
-        # Preserve raw importance for feedback and individual references.
         self.importances = [_to_cpu(importance) for importance in importances]
+
         if not self.importances:
             raise ValueError("At least one task importance is required")
-        self.aggregation_importances = (
-            [
-                {
-                    name: [
-                        _prepare_importance_factor(value, "cpu", True)[0]
-                        for value in values
-                    ]
-                    for name, values in importance.items()
-                }
-                for importance in self.importances
-            ]
-            if normalize
-            else self.importances
-        )
+
         self.iterations = iterations
         self.eta = eta
         self.regret = regret
+        self.relative = relative
+        self.patience = patience
+        self.baseline = baseline
+
         self.cache = {}
         self.history = {}
+        self.references = {}
+        self.original_reference = None
+
         if feedback == "reconstruction":
-            self.feedback = ReconstructionFeedback(context, self.importances, geometry)
+            self.feedback = ReconstructionFeedback(
+                context,
+                self.importances,
+                geometry,
+                relative=relative,
+            )
+
         elif feedback == "loss":
-            self.feedback = FunctionalFeedback(context)
+            self.feedback = FunctionalFeedback(
+                context,
+                metric=metric,
+                n_feedback_samples=n_feedback_samples,
+                feedback_seed=feedback_seed,
+            )
+
         else:
             raise ValueError(f"Unknown DRO feedback: {feedback}")
 
+        if self.feedback.n_tasks != len(self.importances):
+            raise ValueError("Feedback and importance task counts differ")
+
+        self.aggregation_importances = self._prepare_importances(
+            feedback, geometry, normalize
+        )
+
+    def _prepare_importances(self, feedback, geometry, normalize):
+        """Prepare importance factors consistently with the feedback."""
+        if not normalize:
+            return self.importances
+
+        if feedback == "reconstruction":
+            if not self.relative:
+                return self.importances
+
+            # Normalize each task's complete reconstruction geometry.
+            exponent = 0.5 if geometry == "row_column" else 1.0
+
+            return [
+                {
+                    name: [value / float(normalizer) ** exponent for value in values]
+                    for name, values in importance.items()
+                }
+                for importance, normalizer in zip(
+                    self.importances,
+                    self.feedback.normalizers,
+                )
+            ]
+
+        return _normalize_functional_importances(self.importances)
+
     def _single_reference(self, ratio):
-        scores = []
-        for i, importance in enumerate(self.importances):
-            importance = _weighted_mean([importance], [1.0], self.context.device)
-            backbone, models = self.context.compress(ratio, importance, task_index=i)
-            scores.append(self.feedback(backbone, models, [i]).item())
-            del backbone, models, importance
-        return torch.tensor(scores, dtype=torch.float64)
+        return _single_task_scores(self.context, self.feedback, self.importances, ratio)
+
+    def _get_reference(self, ratio):
+        """Compute the reference required for regret and normalization."""
+        if isinstance(self.feedback, ReconstructionFeedback):
+            # Reconstruction feedback handles its own normalization.
+            return self._single_reference(ratio) if self.regret else None
+
+        if not self.regret and not self.relative:
+            return None
+
+        if self.baseline == "single":
+            return self._single_reference(ratio)
+
+        # Original model performance is independent of the retention ratio.
+        if self.original_reference is None:
+            self.original_reference = self.feedback(
+                self.context.backbone,
+                self.context.models,
+            )
+
+        return self.original_reference
+
+    def _compute_scores(self, backbone, models, reference):
+        """Convert feedback into per-task costs for Hedge."""
+        scores = self.feedback(backbone, models)
+
+        if isinstance(self.feedback, ReconstructionFeedback):
+            return scores - reference if self.regret else scores
+
+        accuracy = self.feedback.metric == "acc"
+
+        if self.regret:
+            scores = reference - scores if accuracy else scores - reference
+
+        elif accuracy:
+            scores = 1.0 - scores
+
+        if self.relative:
+            scores = scores / reference.clamp_min(self.feedback.eps)
+
+        return scores
+
+    @staticmethod
+    def _get_weights(cumulative_scores, eta):
+        """Compute Hedge weights, including the infinite-rate limit."""
+        if eta is None:
+            leaders = cumulative_scores == cumulative_scores.max()
+            return leaders.double() / leaders.sum()
+
+        return (eta * cumulative_scores).softmax(dim=0)
+
+    @staticmethod
+    def _mixability_gap(cumulative_scores, scores, weights, eta):
+        """Compute the AdaHedge mixability gap."""
+        centered = scores - torch.dot(weights, scores)
+
+        if eta is None:
+            gap = (cumulative_scores + centered).max() - cumulative_scores.max()
+
+        else:
+            log_weights = (eta * cumulative_scores).log_softmax(dim=0)
+
+            gap = (
+                torch.logsumexp(
+                    log_weights + eta * centered,
+                    dim=0,
+                )
+                / eta
+            )
+
+        return gap.clamp_min(0).item()
 
     def __call__(self, ratio):
         if ratio in self.cache:
             return _weighted_mean(
-                self.aggregation_importances, self.cache[ratio], self.context.device
+                self.aggregation_importances,
+                self.cache[ratio],
+                self.context.device,
             )
 
         n = len(self.importances)
-        log_weights = torch.zeros(n, dtype=torch.float64)
-        reference = (
-            self._single_reference(ratio)
-            if self.regret
-            else torch.zeros(n, dtype=torch.float64)
-        )
-        best_weights, best_score = None, float("inf")
+        cumulative_scores = torch.zeros(n, dtype=torch.float64)
+        cumulative_gap = 0.0
+
+        reference = self._get_reference(ratio)
+
+        if reference is not None and not torch.isfinite(reference).all():
+            raise RuntimeError("Nonfinite DRO reference")
+
+        self.references[ratio] = reference
+
+        best_weights = None
+        best_score = float("inf")
+        no_improvement = 0
         history = []
+
         for iteration in range(self.iterations):
-            weights = log_weights.softmax(dim=0)
+            eta = self.eta
+
+            if eta is None and cumulative_gap > 0 and n > 1:
+                eta = log(n) / cumulative_gap
+
+            weights = self._get_weights(cumulative_scores, eta)
+
             importance = _weighted_mean(
-                self.aggregation_importances, weights, self.context.device
+                self.aggregation_importances,
+                weights,
+                self.context.device,
             )
+
             backbone, models = self.context.compress(ratio, importance)
-            scores = self.feedback(backbone, models) - reference
+
+            scores = self._compute_scores(
+                backbone,
+                models,
+                reference,
+            )
+
             del backbone, models, importance
+
             if not torch.isfinite(scores).all():
                 raise RuntimeError("Nonfinite DRO feedback")
+
             worst = scores.max().item()
+
+            if worst < best_score:
+                best_score = worst
+                best_weights = weights.clone()
+                no_improvement = 0
+            else:
+                no_improvement += 1
+
+            centered_scores = scores - scores.max()
+
+            gap = None
+
+            if self.eta is None:
+                gap = self._mixability_gap(
+                    cumulative_scores,
+                    centered_scores,
+                    weights,
+                    eta,
+                )
+
+                cumulative_gap += gap
+
+            cumulative_scores += centered_scores
+            cumulative_scores -= cumulative_scores.max()
+
             history.append(
                 {
                     "weights": weights.tolist(),
                     "scores": scores.tolist(),
                     "max_score": worst,
+                    "eta": eta,
+                    "mixability_gap": gap,
                 }
             )
+
+            eta_str = "inf" if eta is None else f"{eta:.6g}"
+
             print(
-                f"DRO ratio={ratio:g}, iteration={iteration + 1}: max score={worst:.6g}",
+                f"DRO ratio={ratio:g}, "
+                f"iteration={iteration + 1}: "
+                f"max score={worst:.6g}, "
+                f"best score={best_score:.6g}, "
+                f"eta={eta_str}",
                 flush=True,
             )
-            if worst < best_score:
-                best_score, best_weights = worst, weights.clone()
-            log_weights = log_weights + self.eta * scores
-            log_weights -= torch.logsumexp(log_weights, dim=0)
+
+            if self.patience is not None and no_improvement >= self.patience:
+                print(
+                    f"DRO ratio={ratio:g}: early stopping at iteration {iteration + 1}",
+                    flush=True,
+                )
+                break
+
         self.cache[ratio] = best_weights
         self.history[ratio] = history
+
         return _weighted_mean(
-            self.aggregation_importances, best_weights, self.context.device
+            self.aggregation_importances,
+            best_weights,
+            self.context.device,
         )
 
     def diagnostics(self, ratio):
+        reference = self.references[ratio]
+
         return {
             "weights": self.cache[ratio].tolist(),
+            "reference": reference.tolist() if reference is not None else None,
             "iterations": self.history[ratio],
         }
 
 
-# Aggregator registry
-# -------------------
+class ERMAggregator:
+    """Minimize mean calibration risk over task weights with SPSA and Adam.
+
+    Each ratio starts from uniform weights and evaluates two perturbations
+    per step. Only the best evaluated weights are returned. No gradients
+    through the compressor or task models are required.
+    """
+
+    def __init__(
+        self,
+        importances,
+        context,
+        iterations=24,
+        lr=0.1,
+        perturbation=0.1,
+        metric="loss",
+        baseline="single",
+        relative=True,
+        normalize=True,
+        n_feedback_samples=None,
+        feedback_seed=0,
+        seed=0,
+        patience=None,
+    ):
+        if type(iterations) is not int or iterations < 1:
+            raise ValueError("iterations must be a positive integer")
+        if patience is not None and (type(patience) is not int or patience < 1):
+            raise ValueError("patience must be a positive integer or None")
+        for name, value in (("lr", lr), ("perturbation", perturbation)):
+            if not isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+        if baseline not in ("single", "original"):
+            raise ValueError("baseline must be 'single' or 'original'")
+
+        self.context = context
+        self.iterations = iterations
+        self.lr = lr
+        self.perturbation = perturbation
+        self.baseline = baseline
+        self.relative = relative
+        self.seed = seed
+        self.patience = patience
+
+        self.importances = [_to_cpu(value) for value in importances]
+        if not self.importances or len(self.importances) != len(
+            context.calibration_loaders
+        ):
+            raise ValueError("Expected one importance per task and at least one task")
+        self.aggregation_importances = (
+            _normalize_functional_importances(self.importances)
+            if normalize
+            else self.importances
+        )
+        self.feedback = FunctionalFeedback(
+            context,
+            metric=metric,
+            n_feedback_samples=n_feedback_samples,
+            feedback_seed=feedback_seed,
+        )
+        self.cache = {}
+        self.references = {}
+        self.original_reference = None
+        self.history = {}
+
+    def _get_reference(self, ratio):
+        if not self.relative:
+            return None
+        if self.baseline == "single":
+            return _single_task_scores(
+                self.context, self.feedback, self.importances, ratio
+            )
+        if self.original_reference is None:
+            self.original_reference = self.feedback(
+                self.context.backbone, self.context.models
+            )
+        return self.original_reference
+
+    def _evaluate(self, ratio, weights, reference):
+        importance = _weighted_mean(
+            self.aggregation_importances, weights, self.context.device
+        )
+        backbone, models = self.context.compress(ratio, importance)
+        values = self.feedback(backbone, models)
+        accuracy = self.feedback.metric == "acc"
+        if reference is None:
+            scores = 1.0 - values if accuracy else values
+        else:
+            delta = reference - values if accuracy else values - reference
+            scores = delta / reference.clamp_min(self.feedback.eps)
+        if not torch.isfinite(scores).all():
+            raise RuntimeError("Nonfinite ERM feedback")
+        return scores
+
+    @torch.no_grad()
+    def _search(self, ratio):
+        n = len(self.importances)
+        reference = self._get_reference(ratio)
+        if reference is not None and not torch.isfinite(reference).all():
+            raise RuntimeError("Nonfinite ERM reference")
+
+        generator = torch.Generator(device="cpu").manual_seed(self.seed)
+        logits = torch.zeros(n, dtype=torch.float64, device="cpu")
+        history = []
+
+        def evaluate(candidate, step, direction):
+            weights = candidate.softmax(dim=0)
+            scores = self._evaluate(ratio, weights, reference)
+            risk = scores.mean().item()
+            history.append(
+                {
+                    "step": step,
+                    "direction": direction,
+                    "weights": weights.tolist(),
+                    "scores": scores.tolist(),
+                    "avg_score": risk,
+                    "max_score": scores.max().item(),
+                }
+            )
+            return risk, weights
+
+        best_score, best_weights = evaluate(logits, 0, "uniform")
+        optimizer = torch.optim.Adam([logits], lr=self.lr)
+        stale = 0
+        for step in range(1, self.iterations + 1):
+            if n == 1:
+                break
+            # A constant shift of all logits has no effect on softmax.
+            # Redraw those directions instead of spending two compressions.
+            while True:
+                delta = torch.empty_like(logits).bernoulli_(0.5, generator=generator)
+                delta.mul_(2).sub_(1)
+                if delta.min() != delta.max():
+                    break
+
+            shift = self.perturbation * delta
+            plus = evaluate(logits + shift, step, "plus")
+            minus = evaluate(logits - shift, step, "minus")
+            score, weights = min(plus, minus, key=lambda pair: pair[0])
+            if score < best_score:
+                best_score, best_weights = score, weights
+                stale = 0
+            else:
+                stale += 1
+
+            print(
+                f"ERM ratio={ratio:g}, step={step}, "
+                f"mean risk (+/-)={plus[0]:.6g}/{minus[0]:.6g}, "
+                f"best={best_score:.6g}",
+                flush=True,
+            )
+            if self.patience is not None and stale >= self.patience:
+                break
+
+            # Restore the expectation of the original Rademacher estimator
+            # after conditioning on a nonconstant direction. Overwrite the
+            # entire gradient each step. Adam only updates the task logits.
+            scale = (1.0 - 2.0 ** (1 - n)) / (2.0 * self.perturbation)
+            logits.grad = delta * ((plus[0] - minus[0]) * scale)
+            optimizer.step()
+
+        self.cache[ratio] = best_weights
+        self.references[ratio] = reference
+        self.history[ratio] = history
+
+    def __call__(self, ratio):
+        if ratio not in self.cache:
+            self._search(ratio)
+        return _weighted_mean(
+            self.aggregation_importances, self.cache[ratio], self.context.device
+        )
+
+    def diagnostics(self, ratio):
+        reference = self.references[ratio]
+        return {
+            "weights": self.cache[ratio].tolist(),
+            "reference": reference.tolist() if reference is not None else None,
+            "iterations": self.history[ratio],
+            "n_evaluations": len(self.history[ratio]),
+        }
+
 
 AGGREGATORS = {
     "power": PowerAggregator,
     "dro": DROAggregator,
+    "erm": ERMAggregator,
 }
